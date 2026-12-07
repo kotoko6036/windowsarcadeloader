@@ -49,6 +49,10 @@ pub mod border;
 #[cfg(windows)]
 mod border_d3d11;
 #[cfg(windows)]
+pub mod fps;
+#[cfg(windows)]
+pub mod sampler;
+#[cfg(windows)]
 mod border_d3d8;
 #[cfg(windows)]
 pub mod rotate;

@@ -274,7 +274,15 @@ fn reset_saved_resolution() {
     unsafe extern "system" {
         fn GetSystemMetrics(index: i32) -> i32;
     }
-    let (w, h) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+    let (mut w, mut h) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+    // the window's own size when it is given one (`WAL_GAME_WINDOW_SIZE=<w>x<h>`): the game
+    // draws at it (macOS: a 16:9 window under the menu bar, not the whole screen)
+    if let Some((ww, hh)) = std::env::var("WAL_GAME_WINDOW_SIZE").ok().and_then(|v| {
+        let (a, b) = v.trim().split_once('x')?;
+        Some((a.parse::<i32>().ok()?, b.parse::<i32>().ok()?))
+    }) {
+        (w, h) = (ww, hh);
+    }
     let fixed: String = text
         .lines()
         .map(|l| {
@@ -455,6 +463,17 @@ pub(crate) fn attach(exe: &str, base: usize) {
         wal_payload_common::input_filter::messages(base);
         crate::bpreader::init("COM4", &[base]);
         crate::projector::init("COM1", &[base]);
+        // `WAL_TC5_GAME_ARGS`: more arguments for the game (`-d3d11`: Direct3D 11 renderer)
+        if std::env::var("WAL_TC5_GAME_ARGS").is_ok_and(|v| !v.trim().is_empty()) {
+            unsafe {
+                if let Some(o) = wal_payload_common::iat::hook_module(base, "kernel32.dll", "CreateProcessW", create_process_w as *const () as usize) {
+                    CREATE_PROCESS_W.store(o, Ordering::Relaxed);
+                }
+                if let Some(o) = wal_payload_common::iat::hook_module(base, "kernel32.dll", "CreateProcessA", create_process_a as *const () as usize) {
+                    CREATE_PROCESS_A.store(o, Ordering::Relaxed);
+                }
+            }
+        }
         if std::env::var("WAL_NAMCOES3_BANAPASS").is_ok_and(|v| v == "1") {
             network(base);
         } else {
@@ -467,14 +486,22 @@ pub(crate) fn attach(exe: &str, base: usize) {
         // size of the screen; this process' own windows keep their sizes
         unsafe {
             std::env::set_var("WAL_WINDOW_POPUP", "1");
-            std::env::set_var("WAL_WINDOW_SIZE", "screen");
+            // `WAL_GAME_WINDOW_SIZE=<w>x<h>`: that size instead (macOS: under the menu bar)
+            let size = std::env::var("WAL_GAME_WINDOW_SIZE").unwrap_or_else(|_| "screen".into());
+            std::env::set_var("WAL_WINDOW_SIZE", size);
         }
     } else if exe.eq_ignore_ascii_case(GAME) {
         GAME_BASE.store(base, Ordering::Relaxed);
         reset_saved_resolution();
         frameless(base);
         bink_null_texture(base);
-        bink_no_device(base);
+        // the guards read the Direct3D 9 RHI's device (+0x34): under Direct3D 11 (`-d3d11`) that
+        // field is something else and every movie frame was skipped (black cut scenes)
+        if std::env::args_os().any(|a| a.to_string_lossy().eq_ignore_ascii_case("-d3d11")) {
+            log!("tc5: Direct3D 11, no movie device guards");
+        } else {
+            bink_no_device(base);
+        }
         patches::hook_usb_key(base, usb_key_enum);
         usio::init(base, usio_poll);
         wal_payload_common::serial::install_in("COM1", gun_board, &[base]);
@@ -482,8 +509,106 @@ pub(crate) fn attach(exe: &str, base: usize) {
         // the game's keyboard and mouse (the PC build's controls): from the launcher only
         crate::game_pads_hidden(base);
         wal_payload_common::input_filter::init(base, |_| false);
+        wal_payload_common::sampler::init();
+        if wal_payload_common::fps::enabled() {
+            match unsafe { wal_payload_common::iat::hook_module(base, "kernel32.dll", "CreateFileW", create_file_w as *const () as usize) } {
+                Some(o) => CREATE_FILE_W.store(o, Ordering::Relaxed),
+                None => log!("tc5: CreateFileW not hooked, no scene names"),
+            }
+            wal_payload_common::fps::init(base);
+        }
     } else {
         log!("tc5: loaded in {exe}, nothing to do");
     }
 }
 
+
+static CREATE_FILE_W: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `CreateFileW` (`WAL_FPS_LOG=1`): a map package the game opens (`...\Maps\<dir>\<name>.umap`)
+/// names the scene of the frame rate log.
+unsafe extern "system" fn create_file_w(name: *const u16, access: u32, share: u32, sa: *mut c_void, disposition: u32, flags: u32, template: *mut c_void) -> *mut c_void {
+    if !name.is_null() {
+        let len = (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count();
+        let path = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) });
+        if path.to_ascii_lowercase().ends_with(".umap") {
+            let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+            let file = &file[..file.len() - 5];
+            // a stage opens all its areas' levels at its start: the stage (TC5_S1_A2_Geom -> TC5_S1);
+            // TC5_Attract, TC5_STAGE_SELECT, TC5_NameEntry as they are
+            let parts: Vec<&str> = file.split('_').collect();
+            let area = if parts.len() >= 2 && parts[1].starts_with('S') && parts[1][1..].chars().all(|c| c.is_ascii_digit()) && parts[1].len() > 1 {
+                format!("{}_{}", parts[0], parts[1])
+            } else {
+                file.to_string()
+            };
+            if !file.contains("InGameHUD") {
+                wal_payload_common::fps::set_scene(&area);
+            }
+        }
+    }
+    let orig: unsafe extern "system" fn(*const u16, u32, u32, *mut c_void, u32, u32, *mut c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(CREATE_FILE_W.load(Ordering::Relaxed)) };
+    unsafe { orig(name, access, share, sa, disposition, flags, template) }
+}
+
+static CREATE_PROCESS_W: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CREATE_PROCESS_A: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The game's command line with `WAL_TC5_GAME_ARGS` appended (other programs: unchanged).
+fn game_command_line(line: &str) -> Option<String> {
+    let extra = std::env::var("WAL_TC5_GAME_ARGS").ok()?;
+    if !line.to_ascii_lowercase().contains("timecrisisgame") {
+        return None;
+    }
+    // a map (`TC5_S2_A1`: an argument not starting with `-`) is the engine's first argument,
+    // right after the program; options go at the end
+    let (maps, options): (Vec<&str>, Vec<&str>) = extra.split_whitespace().partition(|a| !a.starts_with('-'));
+    let line = line.trim_end();
+    let exe_end = if let Some(rest) = line.strip_prefix('"') {
+        rest.find('"').map_or(line.len(), |i| i + 2)
+    } else {
+        line.find(char::is_whitespace).unwrap_or(line.len())
+    };
+    let (exe, args) = line.split_at(exe_end);
+    let mut line = exe.to_string();
+    for m in &maps {
+        line.push(' ');
+        line.push_str(m);
+    }
+    line.push_str(args);
+    for o in &options {
+        line.push(' ');
+        line.push_str(o);
+    }
+    log!("tc5: game started with {line}");
+    Some(line)
+}
+
+unsafe extern "system" fn create_process_w(app: *const u16, cmd: *mut u16, pa: *mut c_void, ta: *mut c_void, inherit: i32, flags: u32, env: *mut c_void, dir: *const u16, si: *mut c_void, pi: *mut c_void) -> i32 {
+    let orig: unsafe extern "system" fn(*const u16, *mut u16, *mut c_void, *mut c_void, i32, u32, *mut c_void, *const u16, *mut c_void, *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(CREATE_PROCESS_W.load(Ordering::Relaxed)) };
+    if !cmd.is_null() {
+        let len = (0..).take_while(|&i| unsafe { *cmd.add(i) } != 0).count();
+        let line = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(cmd, len) });
+        if let Some(new) = game_command_line(&line) {
+            let mut wide: Vec<u16> = new.encode_utf16().chain(Some(0)).collect();
+            return unsafe { orig(app, wide.as_mut_ptr(), pa, ta, inherit, flags, env, dir, si, pi) };
+        }
+    }
+    unsafe { orig(app, cmd, pa, ta, inherit, flags, env, dir, si, pi) }
+}
+
+unsafe extern "system" fn create_process_a(app: *const u8, cmd: *mut u8, pa: *mut c_void, ta: *mut c_void, inherit: i32, flags: u32, env: *mut c_void, dir: *const u8, si: *mut c_void, pi: *mut c_void) -> i32 {
+    let orig: unsafe extern "system" fn(*const u8, *mut u8, *mut c_void, *mut c_void, i32, u32, *mut c_void, *const u8, *mut c_void, *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(CREATE_PROCESS_A.load(Ordering::Relaxed)) };
+    if !cmd.is_null() {
+        let line = unsafe { std::ffi::CStr::from_ptr(cmd as *const std::ffi::c_char) }.to_string_lossy().into_owned();
+        if let Some(new) = game_command_line(&line) {
+            let mut bytes: Vec<u8> = new.into_bytes();
+            bytes.push(0);
+            return unsafe { orig(app, bytes.as_mut_ptr(), pa, ta, inherit, flags, env, dir, si, pi) };
+        }
+    }
+    unsafe { orig(app, cmd, pa, ta, inherit, flags, env, dir, si, pi) }
+}
